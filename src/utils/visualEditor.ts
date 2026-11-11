@@ -1,6 +1,9 @@
+import { buildStructuredSelector } from './structuredEdit.ts'
+
 export interface VisualEditorSelectedElement {
   tagName: string
   selector: string
+  structuredSelector?: string
   text: string
   id?: string
   className?: string
@@ -13,15 +16,21 @@ interface VisualEditorMessage {
   source: 'yu_ai_visual_editor'
   type: 'element-selected'
   payload: VisualEditorSelectedElement
+  bindingId: number
 }
 
 interface CreateVisualEditorOptions {
   onSelect?: (payload: VisualEditorSelectedElement) => void
+  onClear?: () => void
 }
 
 interface BoundFrameContext {
   cleanup: () => void
   iframeWindow: Window
+  iframe: HTMLIFrameElement
+  document: Document
+  documentHref: string
+  bindingId: number
 }
 
 const MESSAGE_SOURCE = 'yu_ai_visual_editor'
@@ -47,7 +56,7 @@ function canInspectElement(target: EventTarget | null): target is HTMLElement {
 }
 
 function normalizeText(text?: string, maxLength = 120) {
-  const normalized = text?.replace(/\s+/g, ' ').trim() || ''
+  const normalized = typeof text === 'string' ? text.replace(/\s+/g, ' ').trim() : ''
   if (!normalized) {
     return ''
   }
@@ -78,6 +87,7 @@ function extractSelectedElement(element: HTMLElement): VisualEditorSelectedEleme
   return {
     tagName: element.tagName.toLowerCase(),
     selector: buildSelector(element),
+    structuredSelector: buildStructuredSelector(element),
     text: normalizeText(
       element.innerText ||
         element.textContent ||
@@ -91,6 +101,35 @@ function extractSelectedElement(element: HTMLElement): VisualEditorSelectedEleme
     href: element.getAttribute('href')?.trim() || undefined,
     placeholder: element.getAttribute('placeholder')?.trim() || undefined,
   }
+}
+
+/** 消息只是选择通知；必须同时验证来源、绑定代次和当前 DOM，不能信任页面自报字段。 */
+export function isCurrentSelectionMessage(
+  event: Pick<MessageEvent, 'source' | 'origin' | 'data'>,
+  context: { enabled: boolean; frameWindow: Window | null; origin: string; bindingId: number },
+): boolean {
+  if (
+    !context.enabled ||
+    !context.frameWindow ||
+    event.source !== context.frameWindow ||
+    event.origin !== context.origin
+  )
+    return false
+  const data = event.data as Partial<VisualEditorMessage> | null
+  const payload = data?.payload
+  return (
+    data?.source === MESSAGE_SOURCE &&
+    data.type === 'element-selected' &&
+    data.bindingId === context.bindingId &&
+    !!payload &&
+    typeof payload === 'object' &&
+    typeof payload.tagName === 'string' &&
+    typeof payload.selector === 'string' &&
+    payload.selector.length <= 2048 &&
+    typeof payload.text === 'string' &&
+    payload.text.length <= 123 &&
+    (payload.structuredSelector === undefined || typeof payload.structuredSelector === 'string')
+  )
 }
 
 function injectStyle(doc: Document) {
@@ -181,15 +220,49 @@ export function createVisualEditor(options: CreateVisualEditorOptions = {}) {
   let boundFrame: BoundFrameContext | null = null
   let selectedElement: HTMLElement | null = null
   let hoveredElement: HTMLElement | null = null
+  let bindingId = 0
+
+  const currentSelection = () => {
+    try {
+      // pushState 不触发导航事件，发送和消息处理时仍需核对绑定时的地址。
+      if (boundFrame && boundFrame.iframeWindow.location.href !== boundFrame.documentHref) {
+        bindToIframe(boundFrame.iframe)
+        return null
+      }
+      if (
+        !enabled ||
+        !boundFrame ||
+        boundFrame.iframe.contentWindow !== boundFrame.iframeWindow ||
+        boundFrame.iframeWindow.document !== boundFrame.document ||
+        !selectedElement?.isConnected ||
+        selectedElement.ownerDocument !== boundFrame.document
+      )
+        return null
+      return extractSelectedElement(selectedElement)
+    } catch {
+      return null
+    }
+  }
 
   const handleMessage = (event: MessageEvent<VisualEditorMessage>) => {
-    if (event.origin !== window.location.origin) {
+    if (
+      !isCurrentSelectionMessage(event, {
+        enabled,
+        frameWindow: boundFrame?.iframeWindow ?? null,
+        origin: window.location.origin,
+        bindingId,
+      })
+    )
       return
-    }
-    if (event.data?.source !== MESSAGE_SOURCE || event.data?.type !== 'element-selected') {
+    const payload = currentSelection()
+    if (
+      !payload ||
+      event.data.payload.selector !== payload.selector ||
+      event.data.payload.structuredSelector !== payload.structuredSelector ||
+      event.data.payload.tagName !== payload.tagName
+    )
       return
-    }
-    options.onSelect?.(event.data.payload)
+    options.onSelect?.(payload)
   }
 
   window.addEventListener('message', handleMessage)
@@ -199,6 +272,8 @@ export function createVisualEditor(options: CreateVisualEditorOptions = {}) {
     boundFrame = null
     selectedElement = null
     hoveredElement = null
+    bindingId += 1
+    options.onClear?.()
   }
 
   const bindToIframe = (iframe: HTMLIFrameElement | null) => {
@@ -282,24 +357,30 @@ export function createVisualEditor(options: CreateVisualEditorOptions = {}) {
       selectedElement.classList.remove(HOVER_CLASS)
       selectedElement.classList.add(SELECTED_CLASS)
 
-      const payload = extractSelectedElement(selectedElement)
-      iframeWindow.parent.postMessage(
-        {
-          source: MESSAGE_SOURCE,
-          type: 'element-selected',
-          payload,
-        } satisfies VisualEditorMessage,
-        window.location.origin,
-      )
+      // 选择由父页面安装的监听器直接回传，不借助生成页面可伪造的 postMessage。
+      const payload = currentSelection()
+      if (payload) options.onSelect?.(payload)
     }
 
     doc.addEventListener('mouseover', handleMouseOver, true)
     doc.addEventListener('mouseout', handleMouseOut, true)
     doc.addEventListener('click', handleClick, true)
+    // 同文档导航不会触发 iframe load；清除旧选择后重绑，保持编辑模式可继续选取。
+    const handleSameDocumentNavigation = () => bindToIframe(iframe)
+    iframeWindow.addEventListener('pagehide', detachFrame)
+    iframeWindow.addEventListener('hashchange', handleSameDocumentNavigation)
+    iframeWindow.addEventListener('popstate', handleSameDocumentNavigation)
 
     boundFrame = {
       iframeWindow,
+      iframe,
+      document: doc,
+      documentHref: iframeWindow.location.href,
+      bindingId,
       cleanup: () => {
+        iframeWindow.removeEventListener('pagehide', detachFrame)
+        iframeWindow.removeEventListener('hashchange', handleSameDocumentNavigation)
+        iframeWindow.removeEventListener('popstate', handleSameDocumentNavigation)
         doc.removeEventListener('mouseover', handleMouseOver, true)
         doc.removeEventListener('mouseout', handleMouseOut, true)
         doc.removeEventListener('click', handleClick, true)
@@ -312,6 +393,12 @@ export function createVisualEditor(options: CreateVisualEditorOptions = {}) {
   }
 
   return {
+    getCurrentSelection: currentSelection,
+    clearSelection() {
+      removeHighlight(selectedElement)
+      selectedElement = null
+      options.onClear?.()
+    },
     isEnabled: () => enabled,
     enable(iframe: HTMLIFrameElement | null) {
       enabled = true

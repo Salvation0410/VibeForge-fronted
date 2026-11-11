@@ -89,6 +89,12 @@
             :message="`已选中元素：${selectedElementSummary}`"
             @close="clearSelectedElement"
           />
+          <StructuredEditForm
+            v-if="visualEditMode && selectedElementInfo"
+            :selector="selectedElementInfo.structuredSelector"
+            :disabled="!canVisualEdit || generationUiState !== 'idle'"
+            @apply="applyStructuredEdit"
+          />
           <a-textarea
             v-model:value="inputMessage"
             :auto-size="{ minRows: 3, maxRows: 6 }"
@@ -249,6 +255,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
+import StructuredEditForm from '@/components/StructuredEditForm.vue'
+import { buildStructuredEditMessage, type StructuredEditIntent } from '@/utils/structuredEdit'
 import {
   type AppId,
   cancelAppGeneration,
@@ -354,6 +362,9 @@ const visualEditor = createVisualEditor({
   onSelect: (payload) => {
     selectedElementInfo.value = payload
   },
+  onClear: () => {
+    selectedElementInfo.value = null
+  },
 })
 
 let initializeRequestId = 0
@@ -362,7 +373,11 @@ const activeAppId = computed(() => String(appDetail.value?.id || routeAppId.valu
 const codeGenTypeLabel = computed(() => (appDetail.value?.codeGenType || 'web').toUpperCase())
 const canOperate = computed(() => canManageApp(loginUserStore.loginUser, appDetail.value))
 const canVisualEdit = computed(
-  () => canOperate.value && showPreview.value && !streaming.value && !previewLoading.value,
+  () =>
+    canOperate.value &&
+    showPreview.value &&
+    generationUiState.value === 'idle' &&
+    !previewLoading.value,
 )
 const hasInitPrompt = computed(() => Boolean(appDetail.value?.initPrompt?.trim()))
 const selectedElementSummary = computed(() =>
@@ -583,6 +598,7 @@ const handleResizeHandleKeydown = (event: KeyboardEvent) => {
 
 const clearSelectedElement = () => {
   selectedElementInfo.value = null
+  visualEditor.clearSelection()
 }
 
 const exitVisualEditMode = () => {
@@ -899,6 +915,24 @@ const loadMoreHistory = async () => {
 interface SendMessageOptions {
   isAutoInit?: boolean
   silentSuccess?: boolean
+  editIntent?: StructuredEditIntent
+}
+
+const applyStructuredEdit = async (intent: StructuredEditIntent) => {
+  // 发送前重新读取选择，防止 DOM 变动、预览换页或旧表单导致误改。
+  const selected = visualEditor.getCurrentSelection()
+  if (
+    !canVisualEdit.value ||
+    !visualEditMode.value ||
+    !selected?.structuredSelector ||
+    selected.structuredSelector !== intent.selector ||
+    selectedElementInfo.value?.structuredSelector !== intent.selector
+  ) {
+    clearSelectedElement()
+    message.warning('选中元素已变化，请重新选择后修改')
+    return
+  }
+  await sendMessage(buildStructuredEditMessage(intent), { editIntent: intent })
 }
 
 const sendMessage = async (presetContent?: string, options: SendMessageOptions = {}) => {
@@ -915,7 +949,9 @@ const sendMessage = async (presetContent?: string, options: SendMessageOptions =
     return
   }
 
-  const content = buildVisualEditPrompt(rawContent, selectedElementInfo.value)
+  const content = options.editIntent
+    ? rawContent
+    : buildVisualEditPrompt(rawContent, selectedElementInfo.value)
 
   appendMessage('user', rawContent)
   if (!presetContent) {
@@ -956,6 +992,7 @@ const sendMessage = async (presetContent?: string, options: SendMessageOptions =
   currentEventSource = chatToGenCodeStream({
     appId: activeAppId.value,
     message: content,
+    editIntent: options.editIntent,
     onMessage: (chunk) => {
       if (runId === generationRunId && generationUiState.value === 'running') {
         currentStreamProgress?.push(chunk)

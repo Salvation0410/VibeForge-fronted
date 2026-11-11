@@ -1,6 +1,7 @@
 import axios from 'axios'
 import type { AxiosResponse } from 'axios'
 import { apiTransformResponse } from '@/utils/http'
+import { buildGenerationStreamUrl, type StructuredEditIntent } from '@/utils/structuredEdit'
 
 export interface BaseResponse<T> {
   code: number
@@ -101,6 +102,7 @@ export interface AppGenerationStatus {
 export interface ChatToGenCodeStreamOptions {
   appId: AppId
   message: string
+  editIntent?: StructuredEditIntent
   onMessage?: (chunk: string, payload: ChatGenCodeChunk, event: MessageEvent<string>) => void
   onDone?: (event: MessageEvent) => void
   onBusinessError?: (
@@ -120,20 +122,6 @@ const appRequest = axios.create({
 
 function unwrapResponse<T>(response: AxiosResponse<BaseResponse<T>>): BaseResponse<T> {
   return response.data
-}
-
-function buildSseUrl(
-  path: string,
-  params: Record<string, string | number | undefined | null> = {},
-): string {
-  const searchParams = new URLSearchParams()
-  Object.entries(params).forEach(([key, value]) => {
-    if (value !== undefined && value !== null && value !== '') {
-      searchParams.append(key, String(value))
-    }
-  })
-  const queryString = searchParams.toString()
-  return `${appRequest.defaults.baseURL}${path}${queryString ? `?${queryString}` : ''}`
 }
 
 export function createApp(data: AppAddRequest): Promise<BaseResponse<AppId>> {
@@ -221,21 +209,23 @@ export function getAppGenerationStatus(appId: AppId): Promise<BaseResponse<AppGe
 }
 
 /**
- * SSE code generation.
- *
- * Note:
- * 1. This endpoint returns text/event-stream, so EventSource is a better browser-side fit than axios.
- * 2. Because the backend uses session-based auth, the frontend should stay same-origin or proxy /api.
+ * 使用 EventSource 消费 SSE；保留同源代理与 Session 凭据。
  */
 export function chatToGenCodeStream({
   appId,
   message,
+  editIntent,
   onMessage,
   onDone,
   onBusinessError,
   onError,
 }: ChatToGenCodeStreamOptions): EventSource {
-  const url = buildSseUrl('/apps/chat/gen/code', { appId, message })
+  const url = buildGenerationStreamUrl(
+    appRequest.defaults.baseURL ?? '/api',
+    appId,
+    message,
+    editIntent,
+  )
   const eventSource = new EventSource(url, { withCredentials: true })
   let streamCompleted = false
 
