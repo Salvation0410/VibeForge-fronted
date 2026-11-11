@@ -8,6 +8,12 @@
 
 SSE 请求新增可选 query `editIntent` JSON（version/selector/property/value），消息使用固定中文原文。自由输入不附带此字段；需要支持此契约的后端与 LangGraph 引擎才可获得对应处理，Legacy 引擎会明确拒绝。前端唯一性检查不代表模型已正确定位或实际生成结果已验证。已有的 2000 字符流式窗口、80ms 刷新、终态历史回源和成功后单次预览刷新保持不变。
 
+质量审查返回格式无效、响应未完成或修复内容重复时，生成页显示对应中文原因和重试建议，并保留请求 ID。失败沿用既有预览控制，不触发成功刷新；Vue 工程修改不具备自动回滚保证。错误文案及预览控制可离线验证：
+
+```sh
+node --test --experimental-strip-types tests/generationErrorMessage.test.ts tests/previewRefreshCoordinator.test.ts
+```
+
 ```sh
 node --test --experimental-strip-types tests/structuredEdit.test.ts tests/optimizePrompt.test.ts tests/generationStreamProgress.test.ts tests/previewRefreshCoordinator.test.ts
 npm run type-check

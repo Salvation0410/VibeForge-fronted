@@ -281,6 +281,7 @@ import {
   type GenerationStreamProgress,
 } from '@/utils/generationStreamProgress'
 import { createPreviewRefreshCoordinator } from '@/utils/previewRefreshCoordinator'
+import { generationErrorMessage } from '@/utils/generationErrorMessage'
 import {
   generationStatusPollDelay,
   isTruncatedWithoutPreview,
@@ -1025,17 +1026,7 @@ const sendMessage = async (presetContent?: string, options: SendMessageOptions =
       generationUiState.value = 'idle'
       autoSendingInitPrompt.value = false
       previewRefreshCoordinator.fail(previewRequestKey)
-      const knownErrorMessages: Record<string, string> = {
-        MODEL_OUTPUT_TRUNCATED:
-          '生成内容达到模型输出上限，本轮结果未发布。请减少页面模块，或拆分为多次生成后重试。',
-        HTML_FORMAT_INVALID: 'HTML 输出格式不完整，本轮未发布，请重试。',
-        HTML_VALIDATION_FAILED: 'HTML 完整性校验未通过，本轮未发布，请重试。',
-        HTML_SMOKE_TEST_FAILED: '页面运行检查未通过，本轮未发布，请调整需求后重试。',
-      }
-      const errorMessage =
-        (errorData.errorCode && knownErrorMessages[errorData.errorCode]) ||
-        errorData.message ||
-        '生成过程中出现错误'
+      const errorMessage = generationErrorMessage(errorData)
       const requestHint = errorData.requestId ? `（请求 ID：${errorData.requestId}）` : ''
       previewFailureCode.value = errorData.errorCode
 
