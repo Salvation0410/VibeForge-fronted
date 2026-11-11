@@ -24,6 +24,10 @@ node scripts/test-generation-ui.mjs
 
 默认 Chrome 路径为 `C:/Program Files/Google/Chrome/Application/chrome.exe`，其他安装路径通过环境变量 `CHROME_PATH` 指定。脚本不开放远程调试端口，结束时关闭隔离 Vite；结果写入被 Git 忽略的 `doc/generation-ui-result.json`。Chrome 不可用或任一断言失败时返回非零退出码。
 
+界面异步请求按页面与生成轮次校验归属，迟到的详情、历史、预览和停止响应不能覆盖新页面或新一轮消息。停止请求等待期间收到的成功/失败终态会暂存；停止被接受时丢弃，停止请求失败时消费，避免连接已关闭却一直显示生成中。用户已点击停止的这一轮仍保留预览，下一轮成功可正常刷新。
+
+浏览器矩阵现为 54 项，包含原 18 项及停止失败、跨应用导航、迟到详情错误、历史回源/预览加载时开始新一轮等 36 项竞态。测试用 hold/release 门闩控制合成响应顺序，挂起时通过服务器时钟等待、释放后再推进浏览器定时器；Chrome 使用每次独立的临时配置目录，正常结束时清理。
+
 ```sh
 node --test --experimental-strip-types tests/structuredEdit.test.ts tests/optimizePrompt.test.ts tests/generationStreamProgress.test.ts tests/previewRefreshCoordinator.test.ts
 npm run type-check

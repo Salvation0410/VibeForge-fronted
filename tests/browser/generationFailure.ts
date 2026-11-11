@@ -37,7 +37,9 @@ window.fetch = (...args) => {
   return originalFetch(...args)
 }
 
-const pause = (ms = 30) => new Promise(resolve => setTimeout(resolve, ms))
+// Chrome 虚拟时钟会在响应门闩挂起时暂停；用隔离服务器的真实时钟推进观测。
+const pause = (ms = 30) => originalFetch(`/__fixture/tick?ms=${ms}`)
+const flushBrowserTimers = (ms = 150) => new Promise(resolve => setTimeout(resolve, ms))
 async function until(check: () => unknown, description: string) {
   for (let attempt = 0; attempt < 200; attempt++) {
     if (check()) return
@@ -128,6 +130,92 @@ async function main() {
         results.push({ type, scenario, passed: true })
       } catch (error) {
         results.push({ type, scenario, passed: false, error: String(error) })
+      }
+    }
+  }
+  const gate = (path: string) => originalFetch(`/__fixture/${path}`)
+  async function pending() {
+    for (let i = 0; i < 100; i++) {
+      if (await (await gate('pending')).json()) return
+      await pause()
+    }
+    throw new Error('响应门闩未捕获请求')
+  }
+  for (const type of ['html', 'multi_file', 'vue_project']) {
+    for (const scenario of ['cancel-fails-done', 'cancel-fails-error', 'cancel-fails-transport', 'cancel-fails-live',
+      'cancel-navigate', 'poll-navigate', 'detail-navigate', 'detail-navigate-error',
+      'history-navigate', 'history-next-run', 'preview-navigate', 'preview-next-run']) {
+      try {
+        await originalFetch('/__fixture/control', { method: 'POST', body: JSON.stringify({ type, scenario: 'STOPPING' }) })
+        const originId = appId++
+        await router.push(`/apps/${originId}/chat`)
+        await until(() => lastPreviewUrl.includes(`_${originId}/`) && frame()?.contentDocument?.querySelector('#count')
+          && !document.querySelector('.preview-overlay'), '竞态基线')
+        const beforeDocument = frame()!.contentDocument
+        const beforeRequests = previewRequests
+        const stream = await send()
+        if (scenario.startsWith('cancel-fails')) {
+          await gate('hold?kind=cancel')
+          button('停止生成')!.click()
+          await pending()
+          if (scenario === 'cancel-fails-done') stream.emit('done')
+          if (scenario === 'cancel-fails-error') stream.emit('business-error', {
+            errorCode: 'REPAIR_NO_PROGRESS', requestId: 'pending-error', message: 'fixture',
+          })
+          if (scenario === 'cancel-fails-transport') stream.emit('error')
+          await gate('release?fail=true')
+          await flushBrowserTimers()
+          if (scenario === 'cancel-fails-live') {
+            check(button('停止生成') && !button('停止生成')!.disabled, '停止失败后仍可继续原流或再次停止')
+            stream.emit('done')
+            await flushBrowserTimers()
+          }
+          check(button('发送消息'), '停止失败时已收到终态，不得卡在 running')
+          if (scenario === 'cancel-fails-error') check(assistantText().includes('pending-error'), '保留停止等待期间的失败原因')
+          if (scenario === 'cancel-fails-transport') check(assistantText().includes('生成过程被中断'), '保留停止等待期间的连接中断')
+          check(previewRequests === beforeRequests && frame()?.contentDocument === beforeDocument, '停止请求失败也不自动刷新预览')
+        } else if (scenario.endsWith('next-run')) {
+          const previewPending = scenario === 'preview-next-run'
+          await gate(`hold?kind=${previewPending ? 'preview' : 'history'}`)
+          stream.emit('done')
+          await pending()
+          const next = await send()
+          next.emit('message', { d: '新轮次草稿必须保留' })
+          await pause(120)
+          await gate('release')
+          await flushBrowserTimers()
+          check(assistantText().includes('新轮次草稿必须保留'), '旧历史响应不得覆盖新轮次消息')
+          check(previewRequests === beforeRequests + Number(previewPending)
+            && frame()?.contentDocument === beforeDocument, '旧 done 或预览响应不得刷新新一轮生成中的预览')
+          next.emit('business-error', { errorCode: 'REPAIR_NO_PROGRESS' })
+        } else {
+          const kind = scenario === 'cancel-navigate' ? 'cancel' : scenario === 'poll-navigate' ? 'status'
+            : scenario.startsWith('detail-navigate') ? 'detail' : scenario === 'preview-navigate' ? 'preview' : 'history'
+          await gate(`hold?kind=${kind}`)
+          if (['cancel', 'status'].includes(kind)) button('停止生成')!.click()
+          else stream.emit('done')
+          await pending()
+          const destinationId = appId++
+          await router.push(`/apps/${destinationId}/chat`)
+          await until(() => lastPreviewUrl.includes(`_${destinationId}/`) && frame()?.contentDocument?.querySelector('#count')
+            && !document.querySelector('.preview-overlay'), '导航后的预览')
+          const destinationDocument = frame()!.contentDocument
+          const next = await send()
+          next.emit('message', { d: '新应用草稿必须保留' })
+          await pause(120)
+          await gate(`release?fail=${scenario === 'detail-navigate-error'}`)
+          await flushBrowserTimers(200)
+          check(document.querySelector('h1')?.textContent?.includes(String(destinationId)), '旧详情不得覆盖当前应用')
+          check(assistantText().includes('新应用草稿必须保留'), '旧停止或历史响应不得覆盖新应用消息')
+          check(!next.closed && button('停止生成'), '旧停止响应不得关闭新应用事件流')
+          check(frame()?.contentDocument === destinationDocument, '迟到响应不得重建新应用预览')
+          next.emit('business-error', { errorCode: 'REPAIR_NO_PROGRESS' })
+        }
+        results.push({ type, scenario, passed: true })
+      } catch (error) {
+        results.push({ type, scenario, passed: false, error: String(error) })
+      } finally {
+        await gate('release')
       }
     }
   }

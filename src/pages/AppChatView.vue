@@ -369,6 +369,16 @@ const visualEditor = createVisualEditor({
 })
 
 let initializeRequestId = 0
+let detailRequestId = 0
+let historyRequestId = 0
+let pendingGenerationTerminal: (() => void | Promise<void>) | null = null
+
+// 异步响应、异常提示和 finally 都属于发起时的页面/轮次，不能写入后来的页面。
+const captureRequestScope = () => {
+  const pageId = initializeRequestId
+  const runId = generationRunId
+  return () => pageId === initializeRequestId && runId === generationRunId
+}
 
 const activeAppId = computed(() => String(appDetail.value?.id || routeAppId.value))
 const codeGenTypeLabel = computed(() => (appDetail.value?.codeGenType || 'web').toUpperCase())
@@ -709,6 +719,7 @@ const loadPreviewDocument = async () => {
   }
 
   const requestId = ++latestPreviewRequest
+  const belongsToCurrentScope = captureRequestScope()
   const token = Date.now()
   const sourceUrl = appendPreviewCacheParam(previewUrl.value, window.location.href, token)
 
@@ -728,7 +739,7 @@ const loadPreviewDocument = async () => {
     }
 
     const html = await response.text()
-    if (requestId !== latestPreviewRequest) {
+    if (requestId !== latestPreviewRequest || !belongsToCurrentScope()) {
       return false
     }
 
@@ -736,7 +747,7 @@ const loadPreviewDocument = async () => {
     previewRenderKey.value += 1
     return true
   } catch {
-    if (requestId !== latestPreviewRequest) {
+    if (requestId !== latestPreviewRequest || !belongsToCurrentScope()) {
       return false
     }
     previewLoading.value = false
@@ -810,6 +821,8 @@ const disposeStreamProgress = (finish = false) => {
 const resetPageState = () => {
   generationRunId += 1
   generationStopId += 1
+  latestPreviewRequest += 1
+  pendingGenerationTerminal = null
   disposeStreamProgress()
   closeStream()
   autoSendingInitPrompt.value = false
@@ -831,6 +844,10 @@ const resetPageState = () => {
 }
 
 const loadAppDetail = async (appId = routeAppId.value, requestId?: number) => {
+  const belongsToCurrentScope = captureRequestScope()
+  const detailId = ++detailRequestId
+  const isCurrent = () => belongsToCurrentScope() && detailId === detailRequestId
+    && (requestId === undefined || requestId === initializeRequestId)
   if (!appId) {
     message.error('应用 id 无效')
     await router.replace('/home')
@@ -839,7 +856,7 @@ const loadAppDetail = async (appId = routeAppId.value, requestId?: number) => {
 
   try {
     const res = await getAppDetail(appId)
-    if (requestId && requestId !== initializeRequestId) {
+    if (!isCurrent()) {
       return false
     }
     if (!isSuccessCode(res.code) || !res.data) {
@@ -855,6 +872,7 @@ const loadAppDetail = async (appId = routeAppId.value, requestId?: number) => {
     previewUrl.value = buildLocalPreviewUrl(appDetail.value.id, appDetail.value.codeGenType)
     return true
   } catch (error) {
+    if (!isCurrent()) return false
     message.error(error instanceof Error ? error.message : '获取应用详情失败')
     await router.replace('/home')
     return false
@@ -866,17 +884,20 @@ const loadHistoryPage = async (loadMore = false) => {
     return
   }
 
-  if (loadMore) {
-    historyLoadingMore.value = true
-  } else {
-    historyLoadingInitial.value = true
-  }
+  const appId = String(appDetail.value.id)
+  const belongsToCurrentScope = captureRequestScope()
+  const historyId = ++historyRequestId
+  const isCurrent = () => belongsToCurrentScope() && historyId === historyRequestId
+  historyLoadingMore.value = loadMore
+  historyLoadingInitial.value = !loadMore
 
   try {
-    const res = await listAppChatHistory(String(appDetail.value.id), {
+    const res = await listAppChatHistory(appId, {
       pageSize: HISTORY_PAGE_SIZE,
       lastCreateTime: loadMore ? historyCursor.value : undefined,
     })
+
+    if (!isCurrent()) return
 
     if (!isSuccessCode(res.code)) {
       throw new Error(res.message || '加载对话历史失败')
@@ -894,15 +915,16 @@ const loadHistoryPage = async (loadMore = false) => {
     historyCursor.value = orderedPage[0]?.createTime
     hasMoreHistory.value = pageRecords.length >= HISTORY_PAGE_SIZE && Boolean(historyCursor.value)
   } catch (error) {
+    if (!isCurrent()) return
     const errorMessage = error instanceof Error ? error.message : '加载对话历史失败'
 
     message.error(errorMessage)
   } finally {
-    if (!loadMore) {
-      historyInitialized.value = true
+    if (isCurrent()) {
+      if (!loadMore) historyInitialized.value = true
+      historyLoadingInitial.value = false
+      historyLoadingMore.value = false
     }
-    historyLoadingInitial.value = false
-    historyLoadingMore.value = false
   }
 }
 
@@ -967,6 +989,11 @@ const sendMessage = async (presetContent?: string, options: SendMessageOptions =
 
   const assistantMessageId = appendAssistantPlaceholder('正在生成，已接收 0 个字符')
   const runId = ++generationRunId
+  generationStopId += 1
+  pendingGenerationTerminal = null
+  previewLoading.value = false
+  historyLoadingInitial.value = false
+  historyLoadingMore.value = false
   const previewRequestKey = String(runId)
   previewRefreshCoordinator.begin(previewRequestKey)
 
@@ -990,6 +1017,16 @@ const sendMessage = async (presetContent?: string, options: SendMessageOptions =
     },
   })
 
+  const settleGeneration = (action: () => void | Promise<void>) => {
+    if (runId !== generationRunId) return
+    if (generationUiState.value === 'stopping') {
+      // 流层已消费终态并关闭连接；停止失败时必须回放，不能等一个不会再来的 done。
+      pendingGenerationTerminal = action
+      return
+    }
+    return action()
+  }
+
   currentEventSource = chatToGenCodeStream({
     appId: activeAppId.value,
     message: content,
@@ -999,27 +1036,23 @@ const sendMessage = async (presetContent?: string, options: SendMessageOptions =
         currentStreamProgress?.push(chunk)
       }
     },
-    onDone: async () => {
-      if (runId !== generationRunId || generationUiState.value === 'stopping') {
-        return
-      }
+    onDone: () => settleGeneration(async () => {
       disposeStreamProgress(true)
       currentEventSource = null
       streaming.value = false
       generationUiState.value = 'idle'
       autoSendingInitPrompt.value = false
-      await loadAppDetail()
+      if (!await loadAppDetail() || runId !== generationRunId) return
       await loadHistoryPage(false)
+      if (runId !== generationRunId) return
       // 后端发布完成并发出 done 后，当前轮次只允许刷新一次；不再依赖定时猜测构建时机。
       await previewRefreshCoordinator.complete(previewRequestKey)
+      if (runId !== generationRunId) return
       if (!options.silentSuccess) {
         message.success('本轮生成完成')
       }
-    },
-    onBusinessError: (errorData) => {
-      if (runId !== generationRunId || generationUiState.value === 'stopping') {
-        return
-      }
+    }),
+    onBusinessError: (errorData) => settleGeneration(() => {
       disposeStreamProgress()
       currentEventSource = null
       streaming.value = false
@@ -1040,11 +1073,8 @@ const sendMessage = async (presetContent?: string, options: SendMessageOptions =
       } else {
         message.error(`${errorMessage}${requestHint}`)
       }
-    },
-    onError: () => {
-      if (runId !== generationRunId || generationUiState.value === 'stopping') {
-        return
-      }
+    }),
+    onError: () => settleGeneration(() => {
       disposeStreamProgress()
       currentEventSource = null
       streaming.value = false
@@ -1061,16 +1091,17 @@ const sendMessage = async (presetContent?: string, options: SendMessageOptions =
       } else {
         message.error('生成过程异常中断')
       }
-    },
+    }),
   })
 }
 
-const waitForGenerationIdle = async (stopId: number, committing: boolean) => {
+const waitForGenerationIdle = async (stopId: number, committing: boolean, appId: string) => {
   let attempt = 0
   let warned = false
   while (stopId === generationStopId && generationUiState.value === 'stopping') {
     try {
-      const response = await getAppGenerationStatus(activeAppId.value)
+      const response = await getAppGenerationStatus(appId)
+      if (stopId !== generationStopId) return
       if (!isSuccessCode(response.code) || !response.data) {
         throw new Error(response.message || '查询停止状态失败')
       }
@@ -1081,8 +1112,9 @@ const waitForGenerationIdle = async (stopId: number, committing: boolean) => {
       if (generationUiState.value === 'idle') {
         streaming.value = false
         autoSendingInitPrompt.value = false
-        await loadAppDetail()
+        if (!await loadAppDetail(appId) || stopId !== generationStopId) return
         await loadHistoryPage(false)
+        if (stopId !== generationStopId) return
         if (committing) {
           // COMMITTING 后回到 IDLE 不能证明发布成功；停止流程保留当前 iframe。
           message.info('后台任务已结束，预览保持不变。可点击“刷新预览”查看最新结果。')
@@ -1096,6 +1128,7 @@ const waitForGenerationIdle = async (stopId: number, committing: boolean) => {
         return
       }
     } catch {
+      if (stopId !== generationStopId) return
       if (!warned) {
         warned = true
         message.warning('仍在确认后台停止状态，请稍候。')
@@ -1118,20 +1151,24 @@ const stopGeneration = async () => {
   }
 
   const stopId = ++generationStopId
+  const appId = activeAppId.value
   try {
-    const response = await cancelAppGeneration(activeAppId.value)
+    const response = await cancelAppGeneration(appId)
+    if (stopId !== generationStopId) return
     if (!isSuccessCode(response.code) || !response.data) {
       throw new Error(response.message || '停止生成失败')
     }
     generationRunId += 1
+    pendingGenerationTerminal = null
     disposeStreamProgress()
     closeStream()
     generationUiState.value = resolveGenerationUiState(response.data.state, generationUiState.value)
     if (generationUiState.value === 'idle') {
       streaming.value = false
       autoSendingInitPrompt.value = false
-      await loadAppDetail()
+      if (!await loadAppDetail(appId) || stopId !== generationStopId) return
       await loadHistoryPage(false)
+      if (stopId !== generationStopId) return
       // 停止响应的 IDLE 只说明执行结束，不能代替成功 done 授权自动刷新。
       if (target?.role === 'assistant') {
         target.content = '本轮生成已结束，当前状态已同步。'
@@ -1139,11 +1176,14 @@ const stopGeneration = async () => {
       message.info('后台任务已结束，预览保持不变。可点击“刷新预览”查看最新结果。')
       return
     }
-    await waitForGenerationIdle(stopId, response.data.state === 'COMMITTING')
+    await waitForGenerationIdle(stopId, response.data.state === 'COMMITTING', appId)
   } catch (error) {
     if (stopId !== generationStopId) return
     generationUiState.value = 'running'
     message.error(error instanceof Error ? error.message : '停止生成失败，请重试')
+    const terminal = pendingGenerationTerminal
+    pendingGenerationTerminal = null
+    await terminal?.()
   }
 }
 
@@ -1366,6 +1406,9 @@ watch(showResizableSplit, (value) => {
 })
 
 onBeforeUnmount(() => {
+  initializeRequestId += 1
+  latestPreviewRequest += 1
+  pendingGenerationTerminal = null
   previewRefreshCoordinator.dispose()
   window.removeEventListener('resize', updateWindowWidth)
   stopResizePanels()
