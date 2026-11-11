@@ -14,6 +14,16 @@ SSE 请求新增可选 query `editIntent` JSON（version/selector/property/value
 node --test --experimental-strip-types tests/generationErrorMessage.test.ts tests/previewRefreshCoordinator.test.ts
 ```
 
+点击“停止生成”后，即使服务端直接返回 IDLE，或先返回 COMMITTING 再结束，前端也保留当前预览；这些状态不能证明新产物已成功发布。需要查看最新结果时可手动点击“刷新预览”。
+
+生成界面故障注入测试使用本机 Chrome headless，挂载真实 `AppChatView`，对三类应用检查三个质量失败码、停止 IDLE/STOPPING/COMMITTING、迟到事件和后续成功重试。HTTP、EventSource、用户与预览均为合成夹具，隔离 Vite 不连接后端或模型；不证明真实 SSE、取消或发布成功。
+
+```sh
+node scripts/test-generation-ui.mjs
+```
+
+默认 Chrome 路径为 `C:/Program Files/Google/Chrome/Application/chrome.exe`，其他安装路径通过环境变量 `CHROME_PATH` 指定。脚本不开放远程调试端口，结束时关闭隔离 Vite；结果写入被 Git 忽略的 `doc/generation-ui-result.json`。Chrome 不可用或任一断言失败时返回非零退出码。
+
 ```sh
 node --test --experimental-strip-types tests/structuredEdit.test.ts tests/optimizePrompt.test.ts tests/generationStreamProgress.test.ts tests/previewRefreshCoordinator.test.ts
 npm run type-check

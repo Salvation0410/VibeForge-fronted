@@ -1084,9 +1084,8 @@ const waitForGenerationIdle = async (stopId: number, committing: boolean) => {
         await loadAppDetail()
         await loadHistoryPage(false)
         if (committing) {
-          syncPreviewState()
-          if (showPreview.value) await loadPreviewDocument()
-          message.info('本轮已进入发布阶段，最新结果已完成同步。')
+          // COMMITTING 后回到 IDLE 不能证明发布成功；停止流程保留当前 iframe。
+          message.info('后台任务已结束，预览保持不变。可点击“刷新预览”查看最新结果。')
         } else {
           const target = messages.value[messages.value.length - 1]
           if (target?.role === 'assistant') {
@@ -1133,12 +1132,11 @@ const stopGeneration = async () => {
       autoSendingInitPrompt.value = false
       await loadAppDetail()
       await loadHistoryPage(false)
-      syncPreviewState()
-      if (showPreview.value) await loadPreviewDocument()
+      // 停止响应的 IDLE 只说明执行结束，不能代替成功 done 授权自动刷新。
       if (target?.role === 'assistant') {
         target.content = '本轮生成已结束，当前状态已同步。'
       }
-      message.info('后台任务已结束')
+      message.info('后台任务已结束，预览保持不变。可点击“刷新预览”查看最新结果。')
       return
     }
     await waitForGenerationIdle(stopId, response.data.state === 'COMMITTING')
