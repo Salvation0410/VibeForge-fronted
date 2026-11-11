@@ -7,13 +7,13 @@ import { writeFile, mkdir, mkdtemp, rm } from 'node:fs/promises'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const chrome = process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe'
+const delivery = process.argv.includes('--delivery')
 let control = { type: 'html', scenario: 'IDLE' }
-let holdKind = null
-let heldReply = null
+const holdKinds = new Set()
+const heldReplies = new Map()
 function reply(kind, send) {
-  if (holdKind === kind) {
-    holdKind = null
-    heldReply = send
+  if (holdKinds.delete(kind)) {
+    heldReplies.set(kind, send)
   } else send(false)
 }
 // 只提供合成响应，不读取真实会话、不配置代理、不启动后端或调用模型。
@@ -25,24 +25,36 @@ const server = await createServer({
     configureServer(server) {
       server.middlewares.use(async (req, res, next) => {
         const url = new URL(req.url, 'http://localhost')
+        if (url.pathname === '/__fixture/progress') {
+          let body = ''
+          for await (const chunk of req) body += chunk
+          await writeFile(path.join(root, 'doc/delivery-progress.json'), body)
+          res.end('ok')
+          return
+        }
         if (url.pathname === '/__fixture/tick') {
           setTimeout(() => res.end('ok'), Math.min(200, Number(url.searchParams.get('ms')) || 30))
           return
         }
         if (url.pathname === '/__fixture/hold') {
-          holdKind = url.searchParams.get('kind')
+          holdKinds.add(url.searchParams.get('kind'))
           res.end('ok')
           return
         }
         if (url.pathname === '/__fixture/pending') {
-          res.end(JSON.stringify(Boolean(heldReply)))
+          const kind = url.searchParams.get('kind')
+          res.end(JSON.stringify(kind ? heldReplies.has(kind) : heldReplies.size > 0))
           return
         }
         if (url.pathname === '/__fixture/release') {
-          const send = heldReply
-          heldReply = null
-          holdKind = null
-          send?.(url.searchParams.get('fail') === 'true')
+          const kind = url.searchParams.get('kind')
+          for (const key of kind ? [kind] : [...heldReplies.keys()]) {
+            const send = heldReplies.get(key)
+            heldReplies.delete(key)
+            holdKinds.delete(key)
+            send?.(url.searchParams.get('fail') === 'true')
+          }
+          if (!kind) holdKinds.clear()
           res.end('ok')
           return
         }
@@ -54,6 +66,21 @@ const server = await createServer({
           return
         }
         if (!url.pathname.startsWith('/api/')) return next()
+        const download = url.pathname.match(/^\/api\/apps\/download\/(\d+)$/)
+        const markdown = url.pathname.match(/^\/api\/chatHistory\/app\/(\d+)\/export\/markdown$/)
+        if (url.pathname === '/api/apps/deploy' || download || markdown) {
+          let body = ''
+          for await (const chunk of req) body += chunk
+          const operation = download ? 'download' : markdown ? 'export' : 'deploy'
+          const id = download?.[1] || markdown?.[1] || JSON.parse(body).appId
+          reply(`${operation}:${id}`, fail => {
+            res.statusCode = fail ? 500 : 200
+            res.setHeader('Content-Type', fail || operation === 'deploy' ? 'application/json' : 'application/octet-stream')
+            res.end(fail ? JSON.stringify({ message: `交付失败 ${id}` }) : operation === 'deploy'
+              ? JSON.stringify({ code: 0, data: `http://fixture.test/deployed/${id}/` }) : `fixture-${operation}-${id}`)
+          })
+          return
+        }
         if (url.pathname.startsWith('/api/static/')) {
           res.setHeader('Content-Type', 'text/html; charset=utf-8')
           reply('preview', () => res.end('<!doctype html><html><body><h1>旧预览夹具</h1><button id="counter" onclick="document.getElementById(\'count\').textContent=Number(document.getElementById(\'count\').textContent)+1">计数</button><span id="count">0</span></body></html>'))
@@ -104,7 +131,7 @@ try {
   const child = spawn(chrome, ['--headless=new', '--disable-gpu', '--no-first-run',
     `--user-data-dir=${profile}`, '--disable-extensions',
     '--no-default-browser-check', '--window-size=1440,1000', '--virtual-time-budget=60000',
-    '--dump-dom', `http://127.0.0.1:${address.port}/tests/browser/generationFailure.html`], { windowsHide: true })
+    '--dump-dom', `http://127.0.0.1:${address.port}/tests/browser/${delivery ? 'deliveryLifecycle' : 'generationFailure'}.html`], { windowsHide: true })
   let output = ''
   child.stdout.setEncoding('utf8')
   child.stdout.on('data', chunk => { output += chunk })
@@ -125,11 +152,11 @@ try {
   }
   const report = JSON.parse(Buffer.from(match[1], 'base64').toString('utf8'))
   await mkdir(path.join(root, 'doc'), { recursive: true })
-  await writeFile(path.join(root, 'doc/generation-ui-result.json'), JSON.stringify(report, null, 2))
+  await writeFile(path.join(root, `doc/${delivery ? 'delivery-ui' : 'generation-ui'}-result.json`), JSON.stringify(report, null, 2))
   console.log(JSON.stringify(report, null, 2))
-  if (report.error || report.results?.length !== 54 || report.results.some(item => !item.passed)) process.exitCode = 1
+  if (report.error || report.results?.length !== (delivery ? 20 : 54) || report.results.some(item => !item.passed)) process.exitCode = 1
 } finally {
-  heldReply?.(true)
+  for (const send of heldReplies.values()) send(true)
   server.httpServer?.closeAllConnections()
   await server.close()
   // 仅清理本次 mkdtemp 创建且位于仓库忽略目录中的独立浏览器配置。

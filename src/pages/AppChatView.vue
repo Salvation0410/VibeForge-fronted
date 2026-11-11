@@ -380,6 +380,13 @@ const captureRequestScope = () => {
   return () => pageId === initializeRequestId && runId === generationRunId
 }
 
+/** 交付属于发起时的页面；同页开始新一轮生成不取消已发起的下载或部署。 */
+const captureDeliveryScope = () => {
+  const pageId = initializeRequestId
+  const appId = routeAppId.value
+  return () => pageId === initializeRequestId && appId === routeAppId.value
+}
+
 const activeAppId = computed(() => String(appDetail.value?.id || routeAppId.value))
 const codeGenTypeLabel = computed(() => (appDetail.value?.codeGenType || 'web').toUpperCase())
 const canOperate = computed(() => canManageApp(loginUserStore.loginUser, appDetail.value))
@@ -1212,43 +1219,52 @@ const handlePreviewLoad = () => {
 }
 
 const handleDeploy = async () => {
-  if (!activeAppId.value) {
+  if (!activeAppId.value || deploying.value) {
     return
   }
   if (!canOperate.value) {
     message.warning('当前应用仅支持查看，无法部署')
     return
   }
+  const appId = activeAppId.value
+  const isCurrent = captureDeliveryScope()
   deploying.value = true
   try {
-    const res = await deployApp(activeAppId.value)
+    const res = await deployApp(appId)
+    if (!isCurrent()) return
     if (!isSuccessCode(res.code) || !res.data) {
       throw new Error(res.message || '部署失败')
     }
     deployedUrl.value = res.data
     message.success('部署成功，已生成可访问链接')
   } catch (error) {
+    if (!isCurrent()) return
     message.error(error instanceof Error ? error.message : '部署失败')
   } finally {
-    deploying.value = false
+    if (isCurrent()) deploying.value = false
   }
 }
 
 const handleDownloadCode = async () => {
-  if (!activeAppId.value || !canOperate.value) {
+  if (!activeAppId.value || !canOperate.value || downloadingCode.value) {
     return
   }
 
+  const appId = activeAppId.value
+  const fallbackName = sanitizeDownloadFileName(`${appDetail.value?.appName || '应用'}-源码.zip`, '应用-源码.zip')
+  const isCurrent = captureDeliveryScope()
   downloadingCode.value = true
   try {
-    const response = await downloadAppCode(activeAppId.value)
+    const response = await downloadAppCode(appId)
+    if (!isCurrent()) return
     const fileName = getFileNameFromContentDisposition(
       response.headers['content-disposition'],
-      sanitizeDownloadFileName(`${appDetail.value?.appName || '应用'}-源码.zip`, '应用-源码.zip'),
+      fallbackName,
     )
     downloadBlobFile(response.data, fileName)
     message.success('代码压缩包已开始下载')
   } catch (error: unknown) {
+    if (!isCurrent()) return
     const axiosError = error as {
       response?: {
         data?: Blob
@@ -1268,27 +1284,33 @@ const handleDownloadCode = async () => {
       }
     }
 
-    message.error(errorMessage)
+    // Blob 解码也会让出执行权，导航后不能把旧错误提示写入新页面。
+    if (isCurrent()) message.error(errorMessage)
   } finally {
-    downloadingCode.value = false
+    if (isCurrent()) downloadingCode.value = false
   }
 }
 
 const handleExportMarkdown = async () => {
-  if (!activeAppId.value || !canOperate.value || streaming.value) {
+  if (!activeAppId.value || !canOperate.value || streaming.value || exporting.value) {
     return
   }
 
+  const appId = activeAppId.value
+  const fallbackName = `${appDetail.value?.appName || '应用'}-开发对话记录.md`
+  const isCurrent = captureDeliveryScope()
   exporting.value = true
   try {
-    const { blob, fileName } = await exportAppChatHistoryMarkdown(activeAppId.value)
+    const { blob, fileName } = await exportAppChatHistoryMarkdown(appId)
+    if (!isCurrent()) return
     const resolvedName = sanitizeDownloadFileName(
-      fileName || `${appDetail.value?.appName || '应用'}-开发对话记录.md`,
+      fileName || fallbackName,
       '应用-开发对话记录.md',
     )
     downloadBlobFile(blob, resolvedName)
     message.success('Markdown 已开始下载')
   } catch (error: unknown) {
+    if (!isCurrent()) return
     const axiosError = error as {
       response?: {
         data?: Blob
@@ -1308,9 +1330,10 @@ const handleExportMarkdown = async () => {
       }
     }
 
-    message.error(errorMessage)
+    // 错误响应正文异步读取后再次确认页面归属。
+    if (isCurrent()) message.error(errorMessage)
   } finally {
-    exporting.value = false
+    if (isCurrent()) exporting.value = false
   }
 }
 
