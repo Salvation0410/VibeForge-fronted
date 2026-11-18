@@ -40,9 +40,10 @@ function rankedSources(): CustomerServiceSource[] {
 
 test('同文档不同块与另一文档来源完整保留返回顺序和各自身份', () => {
   const sources = rankedSources()
+  const expectedSources = structuredClone(sources)
   const normalized = normalizeCustomerServiceSources(sources)
 
-  assert.deepEqual(normalized, sources)
+  assert.deepEqual(normalized, expectedSources)
   assert.deepEqual(
     normalized.map(({ documentId, documentVersion, chunkId }) => [
       documentId,
@@ -74,15 +75,19 @@ test('重复 chunkId 保留首次来源且第四个不同块不突破三条上�
     excerpt: '第四条不应显示。',
   }
 
-  const normalized = normalizeCustomerServiceSources([first, duplicate, second, third, fourth])
+  const sources = [first, duplicate, second, third, fourth]
+  const sourceSnapshot = structuredClone(sources)
+  const expectedSources = [sourceSnapshot[0], sourceSnapshot[2], sourceSnapshot[3]]
+  const normalized = normalizeCustomerServiceSources(sources)
 
   assert.equal(CUSTOMER_SERVICE_SOURCE_LIMIT, 3)
   assert.equal(normalized.length, CUSTOMER_SERVICE_SOURCE_LIMIT)
-  assert.deepEqual(normalized, [first, second, third])
+  assert.deepEqual(normalized, expectedSources)
 })
 
 test('成功回答状态保留同文档双块的三个公开来源且没有私有下载字段', () => {
   const sources = rankedSources()
+  const expectedSources = structuredClone(sources)
   const answer: CustomerServiceAnswer = {
     answered: true,
     answer: '  请先确认生成成功，再点击部署按钮。  ',
@@ -94,7 +99,7 @@ test('成功回答状态保留同文档双块的三个公开来源且没有私�
   assert.deepEqual(state, {
     status: 'answered',
     answer: '请先确认生成成功，再点击部署按钮。',
-    sources,
+    sources: expectedSources,
   })
   assert.equal(state.status, 'answered')
   if (state.status !== 'answered') {
@@ -118,6 +123,12 @@ test('三来源成功状态分别折叠摘要空白并在 astral 边界保持有
   sources[0]!.excerpt = '  点击部署按钮。\n\t等待  发布完成。  '
   sources[1]!.excerpt = `  ${'a'.repeat(CUSTOMER_SERVICE_EXCERPT_LIMIT - 2)}😀后续内容  `
   sources[2]!.excerpt = '\n 发布完成后\t查看部署地址。  '
+  const sourceSnapshot = structuredClone(sources)
+  const expectedSources = [
+    { ...sourceSnapshot[0], excerpt: '点击部署按钮。 等待 发布完成。' },
+    { ...sourceSnapshot[1], excerpt: `${'a'.repeat(CUSTOMER_SERVICE_EXCERPT_LIMIT - 2)}😀…` },
+    { ...sourceSnapshot[2], excerpt: '发布完成后 查看部署地址。' },
+  ]
 
   const state = normalizeCustomerServiceState({
     type: 'success',
@@ -128,11 +139,7 @@ test('三来源成功状态分别折叠摘要空白并在 astral 边界保持有
   if (state.status !== 'answered') {
     assert.fail('成功回答应进入 answered 状态')
   }
-  assert.deepEqual(state.sources, [
-    { ...sources[0], excerpt: '点击部署按钮。 等待 发布完成。' },
-    { ...sources[1], excerpt: `${'a'.repeat(CUSTOMER_SERVICE_EXCERPT_LIMIT - 2)}😀…` },
-    { ...sources[2], excerpt: '发布完成后 查看部署地址。' },
-  ])
+  assert.deepEqual(state.sources, expectedSources)
   for (const source of state.sources) {
     assert.ok(Array.from(source.excerpt).length <= CUSTOMER_SERVICE_EXCERPT_LIMIT)
     assert.equal(/\s{2,}/u.test(source.excerpt), false)
