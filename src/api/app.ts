@@ -145,7 +145,11 @@ export function getAppDetail(id: AppId): Promise<BaseResponse<AppVO>> {
 
 export function getMyAppPage(data: AppQueryRequest): Promise<BaseResponse<PageResult<AppVO>>> {
   return appRequest
-    .post<BaseResponse<PageResult<AppVO>>>('/apps/my/list/page/vo', data)
+    .post<BaseResponse<PageResult<AppVO>>>('/apps/my/list/page/vo', {
+      sortField: 'createTime',
+      sortOrder: 'descend',
+      ...data,
+    })
     .then(unwrapResponse)
 }
 
