@@ -47,7 +47,7 @@ export interface CustomerServicePaginationSnapshot {
 }
 
 const DOCUMENT_STATUS_META: Record<string, CustomerServiceStatusMeta> = {
-  UPLOADED: { label: '已上传', color: 'blue' },
+  UPLOADED: { label: '等待索引', color: 'blue' },
   INDEXING: { label: '索引中', color: 'processing' },
   ACTIVE: { label: '已启用', color: 'success' },
   FAILED: { label: '处理失败', color: 'error' },

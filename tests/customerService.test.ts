@@ -55,7 +55,7 @@ test('知识库文件校验拒绝 markdown 等其他扩展名和超过 20 MiB �
 })
 
 test('文档和 ETL 状态使用中文标签并为未知值提供稳定兜底', () => {
-  assert.equal(getCustomerServiceDocumentStatus('UPLOADED').label, '已上传')
+  assert.equal(getCustomerServiceDocumentStatus('UPLOADED').label, '等待索引')
   assert.equal(getCustomerServiceDocumentStatus('INDEXING').label, '索引中')
   assert.equal(getCustomerServiceDocumentStatus('ACTIVE').label, '已启用')
   assert.equal(getCustomerServiceDocumentStatus('FAILED').label, '处理失败')
